@@ -125,6 +125,107 @@ jobs:
           tail -n 40 "$RUNNER_TEMP/both" >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
 
+  # The proof kit of this commit, packed as the published package has it: the compiler, cargo-rattle, the library and prove/. Bazel makes the
+  # proofs of the library here once more, since the kit is made of what the steps of one build wrote (stack/cargo-rattle/make-prove-kit.py).
+  kit:
+    name: the proof kit of main
+    needs: [changed, compiler]
+    if: ${{ needs.compiler.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    outputs:
+      sha256: ${{ steps.pack.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/bazel
+        with:
+          compiler: artifact
+          tools: .
+          root: .
+      - name: Prove the library, and make the kit from what that wrote
+        shell: bash
+        env:
+          SHA: ${{ github.sha }}
+        run: |
+          package="$RUNNER_TEMP/package/rattle-x86_64-linux"
+          mkdir -p "$package"
+          cp rattle/build/rattle stack/cargo-rattle/cargo-rattle "$package/"
+          RATTLE="$PWD/rattle/build/rattle" bash rattle/bootstrap/release/make-std.sh rattle "$package/std"
+          cd rattle
+          bazel build --config=small-disk --noshow_progress --curses=no //library/std //bazel:checked_linux_logic
+          bazel aquery --config=small-disk --noshow_progress --curses=no --output=jsonproto \
+            'mnemonic("Rattle(Logic|Contracts|Theorem|Typing|Interface|Bodies)", deps(//library/std:std) + deps(//bazel:checked_linux_logic))' > "$RUNNER_TEMP/aquery.json"
+          root=$(bazel info --config=small-disk execution_root)
+          python3 -B ../stack/cargo-rattle/make-prove-kit.py --execroot "$root" --aquery "$RUNNER_TEMP/aquery.json" \
+            --compiler build/rattle --commit "$SHA" --out "$package/prove"
+      - id: pack
+        name: Pack it, and say its size and its sum
+        shell: bash
+        run: |
+          tar -C "$RUNNER_TEMP/package" -cf - rattle-x86_64-linux | zstd -q -T0 -o "$RUNNER_TEMP/kit.tar.zst"
+          sum=$(sha256sum "$RUNNER_TEMP/kit.tar.zst" | cut -d' ' -f1)
+          echo "sha256=$sum" >> "$GITHUB_OUTPUT"
+          echo "The proof kit of main: $(stat -c %s "$RUNNER_TEMP/kit.tar.zst") bytes packed, $(du -sm "$RUNNER_TEMP/package" | cut -f1) MiB unpacked, sha256 $sum" | tee -a "$GITHUB_STEP_SUMMARY"
+          df -h / | sed 's/^/disk: /'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: prove-kit
+          path: ${{ runner.temp }}/kit.tar.zst
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: prove-kit-check
+          path: .github/scripts/prove_package.py
+          retention-days: 1
+          if-no-files-found: error
+
+  # Does `cargo-rattle prove` give the right answers with that kit? No checkout here: the script and the answers that it wants come apart
+  # from the package, so the package can't bring its own. The container has no network, and the package is mounted read-only.
+  prove-kit:
+    name: prove from the kit of main alone
+    needs: kit
+    if: ${{ !cancelled() && needs.kit.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions: {}
+    env:
+      # the image of nightly-packages.yml: Debian with Python 3.12, by its digest
+      IMAGE: public.ecr.aws/docker/library/python@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: prove-kit
+          path: ${{ runner.temp }}/kit
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: prove-kit-check
+          path: ${{ runner.temp }}/check
+      - name: Unpack the kit that was packed, and no other
+        shell: bash
+        env:
+          SHA256: ${{ needs.kit.outputs.sha256 }}
+        run: |
+          echo "$SHA256  $RUNNER_TEMP/kit/kit.tar.zst" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/package"
+          zstd -dc "$RUNNER_TEMP/kit/kit.tar.zst" | tar -C "$RUNNER_TEMP/package" -xf -
+          rm "$RUNNER_TEMP/kit/kit.tar.zst"
+      - name: Prove, refuse, and stop at a damaged kit
+        shell: bash
+        run: |
+          docker pull --quiet "$IMAGE"
+          status=0
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges --pids-limit 1024 -u 1000:1000 -e HOME=/tmp \
+            -v "$RUNNER_TEMP/package:/package:ro" -v "$RUNNER_TEMP/check:/check:ro" "$IMAGE" \
+            python3 -B /check/prove_package.py run /package/rattle-x86_64-linux | tee "$RUNNER_TEMP/said" || status=$?
+          { echo '```'; cat "$RUNNER_TEMP/said"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
   select:
     name: the targets of the night
     needs: [changed, compiler]
@@ -323,7 +424,7 @@ jobs:
   # One issue for the night: opened when it is red, commented while it stays red, closed when it is green again.
   report:
     name: tell people when the night is red
-    needs: [changed, compiler, unproved, select, tests, proofs, stack-plan, stack-controls, lean]
+    needs: [changed, compiler, unproved, kit, prove-kit, select, tests, proofs, stack-plan, stack-controls, lean]
     if: ${{ always() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && needs.changed.outputs.changed == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
