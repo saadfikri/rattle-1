@@ -1,0 +1,45 @@
+# A trial on this fork only: do the long tests of antt that no workflow runs pass on a runner, and how long do they take?
+name: essai-antt-longs
+
+on:
+  push:
+    branches: [essai/antt-longs]
+
+permissions: {}
+
+concurrency:
+  group: essai-antt-longs
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  longs:
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [programs-1, programs-2, programs-3, programs-4, units-1, units-2, units-3, units-4]
+    defaults:
+      run:
+        shell: bash
+        working-directory: antt
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          python: "true"
+          rust-key: antt-test
+      - name: Each test alone, with its time
+        env:
+          PART: ${{ matrix.part }}
+        run: python3 -B ../.github/essai_antt_longs.py "$PART"
