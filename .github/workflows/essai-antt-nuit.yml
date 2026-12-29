@@ -1,0 +1,50 @@
+# A trial on this fork only: the job `antt-long` of nightly.yml, as it is there but for `needs` and `if`.
+name: essai-antt-nuit
+
+on:
+  push:
+    branches: [essai/antt-nuit]
+
+permissions: {}
+
+concurrency:
+  group: essai-antt-nuit
+  cancel-in-progress: true
+
+jobs:
+  antt-long:
+    name: AnTT's long tests, ${{ matrix.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ matrix.limit }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: incremental-oracle
+            limit: 95
+          - part: programs
+            limit: 65
+          - part: names-1
+            limit: 100
+          - part: names-2
+            limit: 80
+    # the same as in cache.yml: the key of the build cache is made of them
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          python: "true"
+          rust-key: antt-test
+      - name: Each test by itself
+        env:
+          PART: ${{ matrix.part }}
+        run: python3 -B tools/ci/antt_long.py "$PART"
